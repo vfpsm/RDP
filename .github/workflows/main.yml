@@ -1,0 +1,357 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+
+    # GitHub-hosted runner jobs have a 6-hour maximum.
+    timeout-minutes: 360
+
+    steps:
+      # -------------------------------------------------------
+      # 1. ENABLE AND CONFIGURE WINDOWS RDP
+      # -------------------------------------------------------
+      - name: Configure RDP
+        shell: powershell
+        run: |
+          Write-Host "=== Configuring Remote Desktop ==="
+
+          # Enable Remote Desktop
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" `
+            -Value 0 `
+            -Force
+
+          # Keep Network Level Authentication enabled
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" `
+            -Value 1 `
+            -Force
+
+          # Use TLS security layer
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" `
+            -Value 2 `
+            -Force
+
+          # Remove old firewall rule if present
+          Get-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule `
+            -ErrorAction SilentlyContinue
+
+          # Allow RDP only from Tailscale IPv4 range
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" | Out-Null
+
+          # Restart Remote Desktop service
+          Restart-Service -Name TermService -Force
+
+          Write-Host "RDP configuration completed."
+
+
+      # -------------------------------------------------------
+      # 2. CREATE RDP USER WITH YOUR FIXED PASSWORD
+      # -------------------------------------------------------
+      - name: Create RDP User
+        shell: powershell
+
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+
+        run: |
+          Write-Host "=== Creating RDP User ==="
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+              Write-Error "RDP_PASSWORD GitHub Secret is missing."
+              exit 1
+          }
+
+          $securePassword = ConvertTo-SecureString `
+            $env:RDP_PASSWORD `
+            -AsPlainText `
+            -Force
+
+          try {
+
+              $existingUser = Get-LocalUser `
+                -Name "RDP" `
+                -ErrorAction SilentlyContinue
+
+              if ($existingUser) {
+
+                  Write-Host "RDP user already exists. Updating password..."
+
+                  Set-LocalUser `
+                    -Name "RDP" `
+                    -Password $securePassword
+
+              }
+              else {
+
+                  Write-Host "Creating new RDP user..."
+
+                  New-LocalUser `
+                    -Name "RDP" `
+                    -Password $securePassword `
+                    -AccountNeverExpires `
+                    -PasswordNeverExpires `
+                    -Description "GitHub Actions RDP User"
+              }
+
+          }
+          catch {
+
+              Write-Host ""
+              Write-Host "RDP USER CREATION FAILED."
+              Write-Host ""
+              Write-Host "If the error says the password does not meet"
+              Write-Host "Windows password policy requirements, change"
+              Write-Host "the RDP_PASSWORD secret to a stronger password."
+              Write-Host ""
+
+              throw
+          }
+
+          # Add user to Administrators
+          $adminMember = Get-LocalGroupMember `
+            -Group "Administrators" `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.Name -match '\\RDP$'
+            }
+
+          if (-not $adminMember) {
+
+              Add-LocalGroupMember `
+                -Group "Administrators" `
+                -Member "RDP"
+          }
+
+          # Add user to Remote Desktop Users
+          $rdpMember = Get-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.Name -match '\\RDP$'
+            }
+
+          if (-not $rdpMember) {
+
+              Add-LocalGroupMember `
+                -Group "Remote Desktop Users" `
+                -Member "RDP"
+          }
+
+          Enable-LocalUser -Name "RDP"
+
+          # Verify account
+          $user = Get-LocalUser -Name "RDP"
+
+          if (-not $user) {
+              Write-Error "RDP user creation failed."
+              exit 1
+          }
+
+          Write-Host "RDP user successfully configured."
+          Write-Host "Username: RDP"
+          Write-Host "Password: Stored securely in RDP_PASSWORD secret"
+
+
+      # -------------------------------------------------------
+      # 3. INSTALL TAILSCALE
+      # -------------------------------------------------------
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          Write-Host "=== Installing Tailscale ==="
+
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.102.2-amd64.msi"
+
+          $installerPath = Join-Path `
+            $env:TEMP `
+            "tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri $tsUrl `
+            -OutFile $installerPath
+
+          $process = Start-Process `
+            -FilePath "msiexec.exe" `
+            -ArgumentList @(
+              "/i",
+              "`"$installerPath`"",
+              "/quiet",
+              "/norestart"
+            ) `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -notin @(0, 1641, 3010)) {
+
+              Write-Error "Tailscale installation failed. Exit code: $($process.ExitCode)"
+              exit 1
+          }
+
+          Remove-Item `
+            $installerPath `
+            -Force `
+            -ErrorAction SilentlyContinue
+
+          Start-Service `
+            -Name "Tailscale" `
+            -ErrorAction SilentlyContinue
+
+          Write-Host "Tailscale installed successfully."
+
+
+      # -------------------------------------------------------
+      # 4. CONNECT RUNNER TO YOUR TAILSCALE NETWORK
+      # -------------------------------------------------------
+      - name: Connect to Tailscale
+        shell: powershell
+
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+
+        run: |
+          Write-Host "=== Connecting to Tailscale ==="
+
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+
+              Write-Error "TAILSCALE_AUTH_KEY GitHub Secret is missing."
+              exit 1
+          }
+
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          if (-not (Test-Path $tsExe)) {
+
+              Write-Error "Tailscale executable was not found."
+              exit 1
+          }
+
+          $hostname = "gh-runner-$env:GITHUB_RUN_ID"
+
+          & $tsExe up `
+            "--authkey=$env:TAILSCALE_AUTH_KEY" `
+            "--hostname=$hostname"
+
+          if ($LASTEXITCODE -ne 0) {
+
+              Write-Error "Tailscale connection failed."
+              exit 1
+          }
+
+          Write-Host "Waiting for Tailscale IP..."
+
+          $tsIP = $null
+
+          for ($i = 1; $i -le 20; $i++) {
+
+              try {
+
+                  $result = & $tsExe ip -4
+
+                  if ($result) {
+
+                      $tsIP = (
+                        $result |
+                        Select-Object -First 1
+                      ).Trim()
+
+                      if ($tsIP) {
+                          break
+                      }
+                  }
+
+              }
+              catch {
+              }
+
+              Write-Host "Waiting... attempt $i/20"
+
+              Start-Sleep -Seconds 5
+          }
+
+          if (-not $tsIP) {
+
+              Write-Error "Tailscale IP could not be obtained."
+              exit 1
+          }
+
+          "TAILSCALE_IP=$tsIP" |
+            Out-File `
+              -FilePath $env:GITHUB_ENV `
+              -Encoding utf8 `
+              -Append
+
+          Write-Host ""
+          Write-Host "Tailscale connected successfully."
+          Write-Host "IP Address: $tsIP"
+
+
+      # -------------------------------------------------------
+      # 5. CHECK RDP PORT
+      # -------------------------------------------------------
+      - name: Verify RDP
+        shell: powershell
+        run: |
+          Write-Host "=== Checking RDP ==="
+
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389 `
+            -WarningAction SilentlyContinue
+
+          if (-not $result.TcpTestSucceeded) {
+
+              Write-Error "RDP port 3389 is not responding."
+              exit 1
+          }
+
+          Write-Host ""
+          Write-Host "RDP TCP connection test successful."
+
+
+      # -------------------------------------------------------
+      # 6. SHOW LOGIN DETAILS AND KEEP RUNNER ALIVE
+      # -------------------------------------------------------
+      - name: Maintain RDP Connection
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host "           RDP IS READY"
+          Write-Host "======================================"
+          Write-Host ""
+          Write-Host "Address  : $env:TAILSCALE_IP"
+          Write-Host "Username : RDP"
+          Write-Host "Password : Use your RDP_PASSWORD secret"
+          Write-Host ""
+          Write-Host "======================================"
+          Write-Host ""
+
+          while ($true) {
+
+              Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active"
+
+              Start-Sleep -Seconds 300
+          }
